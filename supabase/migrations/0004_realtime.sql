@@ -1,0 +1,16 @@
+-- Realtime publication for all tables
+alter publication supabase_realtime add table profiles;
+alter publication supabase_realtime add table hospitals;
+alter publication supabase_realtime add table doctors_on_duty;
+alter publication supabase_realtime add table ambulances;
+alter publication supabase_realtime add table incidents;
+alter publication supabase_realtime add table scheme_packets;
+alter publication supabase_realtime add table audit_logs;
+alter publication supabase_realtime add table reports;
+alter publication supabase_realtime add table hospital_staff;
+alter publication supabase_realtime add table patient_cases;
+alter publication supabase_realtime add table hospital_requests;
+alter publication supabase_realtime add table case_notes;
+alter publication supabase_realtime add table case_documents;
+alter publication supabase_realtime add table accident_records;
+alter publication supabase_realtime add table scheme_rules;

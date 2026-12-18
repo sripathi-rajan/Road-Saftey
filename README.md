@@ -1,36 +1,42 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# SETU112 — Golden Hour Response Platform
 
-## Getting Started
+Road Safety Hackathon 2027 (IIT Madras CoERS, Theme 3: Emergency Care).
+Post-crash response: automatic crash detection → SOS → ambulance dispatch →
+hospital pre-admission → scheme filing.
 
-First, run the development server:
+## Structure
+
+pnpm monorepo — four isolated Next.js 14 apps + shared package:
+
+| App | Port | Purpose |
+|---|---|---|
+| `apps/user` | 3001 | Citizen PWA — crash detection, SOS, cancel window, report, first aid, profile |
+| `apps/ambulance` | 3002 | Driver console — dispatch alerts, triage, hospital routing, MIST, QR passport |
+| `apps/hospital` | 3003 | Hospital portal — readiness, incoming board, requests, patient record, schemes |
+| `apps/control` | 3004 | Control room — live map, oversight, timelines, analytics |
+| `packages/shared` | — | Types, mock data, RPC stubs (zod + localStorage), UI kit, map, store |
+| `supabase/` | — | SQL migrations (tables, RLS, RPCs, realtime), seed |
+
+## Run (UI-only demo, no backend needed)
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+pnpm install
+pnpm dev        # starts all four apps in parallel
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Or per app: `pnpm --filter @setu/user dev` (ports 3001–3004).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Demo flow: open `/user` → Drive Mode → simulate crash → cancel window expires
+→ SOS. Open `/ambulance` → Accept → triage → pick hospital. Open `/hospital` →
+login (any role) → demo cases auto-seed → answer requests → admit → schemes.
+Cross-app state syncs via localStorage in the same browser.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Supabase backend (optional)
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Migrations in `supabase/migrations/` create the schema, RLS policies, RPC
+functions (`select_hospital`, `send_request`, `answer_request`,
+`set_case_status`, `verify_patient`, `add_note`, `save_accident_record`,
+`compute_eligibility`, `set_packet_status`) and realtime publication.
+`supabase/seed.sql` seeds 6 Madurai hospitals, 5 ambulances, demo users.
+Set `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` (see
+`.env.example`) to switch RPC stubs to the real backend.

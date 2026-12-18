@@ -1,0 +1,5 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+body { font-family: var(--font-inter), Inter, system-ui, sans-serif; }
+.leaflet-container { font-family: inherit; }
