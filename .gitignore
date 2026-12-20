@@ -37,3 +37,10 @@ next-env.d.ts
 
 **/node_modules
 **/.next
+
+# demo video intermediates
+demo-video/clips/
+demo-video/tts_*.wav
+demo-video/video.mp4
+demo-video/narration.wav
+demo-video/frame_*.png

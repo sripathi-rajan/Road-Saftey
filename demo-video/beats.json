@@ -1,0 +1,96 @@
+{
+  "beats": [
+    {
+      "clip": 0,
+      "t": 4.388,
+      "text": "SafeDrive — road safety, simplified"
+    },
+    {
+      "clip": 0,
+      "t": 7.391,
+      "text": "Crash detection is always armed while you drive"
+    },
+    {
+      "clip": 0,
+      "t": 10.612,
+      "text": "If a crash is detected, it is auto-notified to the department"
+    },
+    {
+      "clip": 0,
+      "t": 14.027,
+      "text": "Witnessed an accident? Report it with a photo — control verifies, then dispatches"
+    },
+    {
+      "clip": 0,
+      "t": 17.332,
+      "text": "Crash detected — cancel window running…"
+    },
+    {
+      "clip": 0,
+      "t": 21.54,
+      "text": "Window expires → SOS sent automatically, ambulance dispatched"
+    },
+    {
+      "clip": 1,
+      "t": 4.896,
+      "text": "Control room — every incident, every step"
+    },
+    {
+      "clip": 1,
+      "t": 7.912,
+      "text": "Crash report → verified instantly → nearest ambulances offered; first to accept wins"
+    },
+    {
+      "clip": 2,
+      "t": 4.366,
+      "text": "CRASH ALERT — like a ride request, nearest units first"
+    },
+    {
+      "clip": 2,
+      "t": 7.176,
+      "text": "Slide to accept — first driver to accept gets the case"
+    },
+    {
+      "clip": 2,
+      "t": 11.476,
+      "text": "Assigned! Route shows estimated time to scene → hospital, and traffic condition"
+    },
+    {
+      "clip": 2,
+      "t": 17.606,
+      "text": "On scene — crew fills a one-tap Patient Care Report in under a minute"
+    },
+    {
+      "clip": 2,
+      "t": 20.98,
+      "text": "One tap — report goes straight to the hospital; ETA and prep checklist update instantly"
+    },
+    {
+      "clip": 2,
+      "t": 27.743,
+      "text": "Hospital prepares before arrival — crew confirms arrival at ER"
+    },
+    {
+      "clip": 3,
+      "t": 5.351,
+      "text": "Hospital portal — information only: who is coming, care report, ETA, what to prepare"
+    },
+    {
+      "clip": 3,
+      "t": 9.762,
+      "text": "Care report, vitals, requested resources and preparation checklist — visible the moment the crew sends it"
+    },
+    {
+      "clip": 4,
+      "t": 4.771,
+      "text": "Control room tracks the full timeline — report, dispatch, care, hospital"
+    }
+  ],
+  "clips": [
+    "C:\\Users\\pathi\\Downloads\\Road-Saftey-main\\Road-Saftey-main\\demo-video\\clips\\clip0.webm",
+    "C:\\Users\\pathi\\Downloads\\Road-Saftey-main\\Road-Saftey-main\\demo-video\\clips\\clip1.webm",
+    "C:\\Users\\pathi\\Downloads\\Road-Saftey-main\\Road-Saftey-main\\demo-video\\clips\\clip2.webm",
+    "C:\\Users\\pathi\\Downloads\\Road-Saftey-main\\Road-Saftey-main\\demo-video\\clips\\clip3.webm",
+    "C:\\Users\\pathi\\Downloads\\Road-Saftey-main\\Road-Saftey-main\\demo-video\\clips\\clip4.webm"
+  ]
+}

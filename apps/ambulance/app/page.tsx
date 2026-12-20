@@ -1,283 +1,703 @@
 'use client';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import dynamic from 'next/dynamic';
-import { INCIDENTS, HOSPITALS, DOCTORS, AMBULANCES } from '@setu/shared';
-import { rankHospitals, shockIndex, siSeverity, sevTone } from '@setu/shared';
-import { useStore, writeStore } from '@setu/shared';
-import { Btn, Card, Chip, Badge, Stepper } from '@setu/shared';
-import { Siren, Navigation, CheckCircle2, QrCode, Send, Moon, Plus, Flame } from 'lucide-react';
-import { QrPassport } from '@setu/shared';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import {
+  accountsForApp, readStore, writeStore, useDb, rpc, onRpcEvent, rankHospitalsTDC, decideReplan, ROUTING,
+  haversineKm, toast, Toaster, Brand,
+} from '@setu/shared';
+import type {
+  Ambulance, Incident, Hospital, DoctorOnDuty, PatientCase, CitizenReport, HazardZone, AppNotification,
+  DemoAccount, ReplanState, ReplanDecision, RankResult,
+} from '@setu/shared';
+import type { LucideIcon } from 'lucide-react';
+import { ClipboardList, FileText, LogOut, Route as RouteIcon, Siren } from 'lucide-react';
+import { LoadingScreen, Tag } from './_components/dark';
+import type { TagTone } from './_components/dark';
+import { LoginScreen } from './_components/login';
+import { DispatchTab } from './_components/dispatch';
+import { OfferTakeover } from './_components/offer';
+import { RouteTab } from './_components/route';
+import type { PendingSuggestion } from './_components/route';
+import { PatientCareTab } from './_components/triage';
+import { HandoffTab } from './_components/handoff';
 
-const MapView = dynamic(() => import('@setu/shared/map').then(m => m.default), { ssr: false });
-const STATUS_COLOR: Record<string, string> = { Reported: '#f59e0b', Dispatched: '#3b82f6', 'On Scene': '#8b5cf6', 'En Route': '#f97316', Admitted: '#10b981', Closed: '#6b7280' };
+type Tab = 'dispatch' | 'triage' | 'route' | 'handoff';
+
+const TABS: { key: Tab; label: string; icon: LucideIcon }[] = [
+  { key: 'dispatch', label: 'Dispatch', icon: Siren },
+  { key: 'triage', label: 'Care report', icon: ClipboardList },
+  { key: 'route', label: 'Route', icon: RouteIcon },
+  { key: 'handoff', label: 'Handoff', icon: FileText },
+];
+
+const MISSION_TONE: Record<string, TagTone> = {
+  Dispatched: 'blue',
+  'On Scene': 'amber',
+  'En Route': 'red',
+  Admitted: 'green',
+  Reported: 'neutral',
+  Closed: 'neutral',
+};
+
+const MISSION_LABEL: Record<string, string> = {
+  Dispatched: 'Assigned',
+  'On Scene': 'On scene',
+  'En Route': 'En route',
+  Admitted: 'Admitted',
+  Reported: 'Assigned',
+  Closed: 'Closed',
+};
 
 export default function AmbulanceApp() {
-  const [stage, setStage] = useState<'login' | 'unit' | 'app'>('login');
-  const [unitId, setUnitId] = useState('a1');
-  const [tab, setTab] = useState<'dispatch' | 'triage' | 'route' | 'handoff'>('dispatch');
-  const [inc, setInc] = useState<any>(INCIDENTS[0]);
-  const [unitsReq, setUnitsReq] = useState(INCIDENTS[0].units_required);
-  const [accepted, setAccepted] = useState(false);
-  const [triage, setTriage] = useState<any>({ avpu: 'V', airway: 'clear', bleeding: 'controlled', hr: 102, sbp: 110, spo2: 96 });
-  const [mist, setMist] = useState<any>({});
-  const [showQr, setShowQr] = useState(false);
-  const [reroute, setReroute] = useState<string | null>(null);
-  const ctOverride = useStore<Record<string, boolean>>('hosp_ct', {});
-  const ambStatus = useStore<Record<string, string>>('amb_status', {});
-  const incStatus = useStore<Record<string, string>>('inc_status', {});
-  const incHosp = useStore<Record<string, string>>('inc_hosp', {});
-  const audioRef = useRef<AudioContext | null>(null);
-  const lastSeen = useRef<string | null>(null);
+  const [ready, setReady] = useState(false);
+  const [account, setAccount] = useState<DemoAccount | null>(null);
+  const [tab, setTab] = useState<Tab>('dispatch');
+  const [now, setNow] = useState<number>(() => Date.now());
 
-  const me = AMBULANCES.find(a => a.id === unitId)!;
-  const status = ambStatus[unitId] ?? me.status;
-  const effectiveInc = { ...inc, status: incStatus[inc.id] ?? inc.status };
+  // Routing brain state
+  const [replanState, setReplanState] = useState<ReplanState>({ hospitalId: null, currentTdcMin: null, lastChangeAt: null });
+  const [suggestion, setSuggestion] = useState<PendingSuggestion | null>(null);
+  const [dismissed, setDismissed] = useState<{ hospitalId: string; until: number } | null>(null);
+  const [invalidation, setInvalidation] = useState<{ reason: string } | null>(null);
 
-  // alert sound on new dispatch
+  // Live DB slices
+  const [incidents] = useDb<Incident[]>('incidents');
+  const [ambulances] = useDb<Ambulance[]>('ambulances');
+  const [hospitals] = useDb<Hospital[]>('hospitals');
+  const [doctors] = useDb<DoctorOnDuty[]>('doctors');
+  const [reports] = useDb<CitizenReport[]>('reports');
+  const [zones] = useDb<HazardZone[]>('zones');
+  const [cases] = useDb<PatientCase[]>('cases');
+  const [notifications] = useDb<AppNotification[]>('notifications');
+
+  /* ------------------------------------------------------------ derived unit */
+  const unit = useMemo(
+    () => (account?.ambulance_id ? ambulances.find(a => a.id === account.ambulance_id) : undefined),
+    [ambulances, account],
+  );
+  const unitId = unit?.id ?? '';
+  const driverName = account?.full_name ?? '';
+
+  const active = useMemo(() => {
+    if (!unitId) return undefined;
+    return incidents
+      .filter(i => Array.isArray(i.assigned_ambulance_ids) && i.assigned_ambulance_ids.includes(unitId) && i.status !== 'Closed')
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+  }, [incidents, unitId]);
+
+  const caseRow = useMemo(
+    () => (active ? cases.find(c => c.incident_id === active.id) : undefined),
+    [cases, active],
+  );
+  const hospitalName = active?.assigned_hospital_id
+    ? hospitals.find(h => h.id === active.assigned_hospital_id)?.name
+    : undefined;
+
+  /* ------------------------------------------------------------ global effects */
+  // Mount: restore session.
   useEffect(() => {
-    if (effectiveInc.status === 'Dispatched' && effectiveInc.assigned_ambulance_ids?.includes(unitId) && lastSeen.current !== effectiveInc.id) {
-      lastSeen.current = effectiveInc.id;
+    try {
+      const sess = readStore<{ accountId?: string | null }>('ambulance_session', {});
+      const acc = accountsForApp('ambulance').find(a => a.id === sess?.accountId) ?? null;
+      setAccount(acc);
+    } catch {
+      /* ignore */
+    }
+    setNow(Date.now());
+    setReady(true);
+  }, []);
+
+  // 1s clock for countdowns, ETAs and elapsed timers.
+  useEffect(() => {
+    if (!ready) return;
+    const iv = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(iv);
+  }, [ready]);
+
+  // Offer waves are advanced only by the control app (sole writer of expireOffers).
+
+  // Release the unit automatically when its mission was closed by another app.
+  useEffect(() => {
+    if (!ready || !unit || active) return;
+    if (unit.status === 'assigned' || unit.status === 'on_scene' || unit.status === 'en_route') {
       try {
-        const AC = window.AudioContext || (window as any).webkitAudioContext;
-        audioRef.current = audioRef.current ?? new AC();
-        [0, 0.25, 0.5].forEach(t => {
-          const o = audioRef.current!.createOscillator(), g = audioRef.current!.createGain();
-          o.frequency.value = 660; o.type = 'square';
-          g.gain.setValueAtTime(0.08, audioRef.current!.currentTime + t);
-          g.gain.exponentialRampToValueAtTime(0.001, audioRef.current!.currentTime + t + 0.2);
-          o.connect(g); g.connect(audioRef.current!.destination); o.start(audioRef.current!.currentTime + t); o.stop(audioRef.current!.currentTime + t + 0.22);
-        });
-        navigator.vibrate?.([200, 100, 200]);
-      } catch {}
+        rpc.setUnitStatus({ ambulance_id: unit.id, status: 'idle' });
+      } catch {
+        /* ignore */
+      }
     }
-  }, [effectiveInc.status, effectiveInc.id, unitId]);
+  }, [ready, unit, active]);
 
-  const si = shockIndex(triage);
-  const sev = siSeverity(si, triage);
+  /* ------------------------------------------------------ offers (incoming) */
+  const offer = useMemo(() => {
+    if (!unit || !unitId || unit.status === 'offline') return null;
+    const withOffer = incidents.filter(i => {
+      if (i.status !== 'Reported') return false;
+      const offers = i.broadcast?.offers ?? [];
+      return offers.some(o => o.ambulance_id === unitId && Date.parse(o.expires_at) > now);
+    });
+    withOffer.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    const inc = withOffer[0];
+    if (!inc) return null;
+    const o = (inc.broadcast?.offers ?? []).find(x => x.ambulance_id === unitId);
+    if (!o) return null;
+    const expiresAt = Date.parse(o.expires_at);
+    if (!Number.isFinite(expiresAt)) return null;
+    return { inc, expiresAt };
+  }, [incidents, unit, unitId, now]);
 
-  const ranked = useMemo(() => {
-    const incLike = { ...effectiveInc, triage, shock_index: si, severity: sev };
-    return rankHospitals(incLike as any, effectiveInc.lat, effectiveInc.lng, ctOverride);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveInc, ctOverride, triage, si]);
+  /* ------------------------------------------------------------ TDC + replan */
+  const mappedHospitals = useMemo(
+    () => hospitals.map((h: any) => ({ ...h, last_heartbeat: typeof h.last_heartbeat === 'number' ? h.last_heartbeat : Date.parse(h.last_heartbeat) })),
+    [hospitals],
+  );
 
-  // reroute banner: if assigned hospital falls out of top-3
-  const prevTop = useRef<string | null>(null);
+  const tdc = useMemo<RankResult | null>(() => {
+    if (!active || !unit) return null;
+    try {
+      return rankHospitalsTDC({
+        incident: active,
+        ambulancePos: { lat: unit.lat, lng: unit.lng },
+        hospitals: mappedHospitals as any,
+        doctors: doctors as any,
+        reports: reports as any,
+        hazardZones: zones as any,
+        now,
+      });
+    } catch {
+      return null;
+    }
+  }, [active, unit, mappedHospitals, doctors, reports, zones, now]);
+
+  const activeIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!ranked.length) return;
-    if (prevTop.current && prevTop.current !== ranked[0].id && effectiveInc.assigned_hospital_id === prevTop.current) {
-      const h = HOSPITALS.find(x => x.id === ranked[0].id);
-      setReroute(`Re-routed: ${h?.name} — ${ranked[0].reasons.join(', ')}`);
-      setTimeout(() => setReroute(null), 8000);
+    activeIdRef.current = active?.id ?? null;
+  }, [active?.id]);
+
+  // Hospital-side invalidation (urgent request answered "cannot do") — also clears any pending suggestion.
+  useEffect(() => {
+    const off = onRpcEvent(e => {
+      if (!e || e.type !== 'routing_invalidated') return;
+      setSuggestion(null);
+      const incId = activeIdRef.current;
+      if (incId && e.payload?.incident_id === incId) {
+        setInvalidation({ reason: String(e.payload?.reason ?? 'Hospital cannot provide a requested resource') });
+      }
+    });
+    return off;
+  }, []);
+
+  // Reset per-mission routing UI when the mission changes.
+  useEffect(() => {
+    setInvalidation(null);
+    setSuggestion(null);
+    setDismissed(null);
+  }, [active?.id]);
+
+  // Keep replan state in sync with the assigned hospital + live TDC.
+  useEffect(() => {
+    if (!active) {
+      setReplanState(prev =>
+        prev.hospitalId === null && prev.currentTdcMin === null && prev.lastChangeAt === null
+          ? prev
+          : { hospitalId: null, currentTdcMin: null, lastChangeAt: null },
+      );
+      return;
     }
-    prevTop.current = ranked[0].id;
-  }, [ranked, effectiveInc.assigned_hospital_id]);
+    const hid = active.assigned_hospital_id ?? null;
+    const tdcMin = hid && tdc ? tdc.all.find(x => x.id === hid)?.tdcMin ?? null : null;
+    setReplanState(prev => {
+      if (prev.hospitalId === hid) {
+        if (prev.currentTdcMin === tdcMin) return prev;
+        return { ...prev, currentTdcMin: tdcMin };
+      }
+      let lastChangeAt: number | null = null;
+      if (hid) {
+        if (prev.hospitalId === null) {
+          const parsed = Date.parse(active.timestamps?.hospital_selected ?? '');
+          lastChangeAt = Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now();
+        } else {
+          lastChangeAt = Date.now();
+        }
+      }
+      return { hospitalId: hid, currentTdcMin: tdcMin, lastChangeAt };
+    });
+  }, [active, tdc]);
 
-  const setIncStatus = (s: string, tsKey?: string) => {
-    writeStore('inc_status', { ...incStatus, [inc.id]: s });
-    setInc((i: any) => ({ ...i, status: s, timestamps: { ...i.timestamps, ...(tsKey ? { [tsKey]: new Date().toISOString() } : {}) } }));
-  };
+  const decision: ReplanDecision = useMemo(() => {
+    if (!active || !tdc) return { action: 'none' };
+    try {
+      return decideReplan(replanState, tdc.ranked, tdc.all, now);
+    } catch {
+      return { action: 'none' };
+    }
+  }, [active, tdc, replanState, now]);
 
-  const accept = () => {
-    setAccepted(true);
-    writeStore('amb_status', { ...ambStatus, [unitId]: 'en_route' });
-    setIncStatus('Dispatched');
-  };
+  // Guard against duplicate side effects (StrictMode double-invoke).
+  const actionGuardRef = useRef<{ key: string; at: number } | null>(null);
+  const allowAction = useCallback((key: string, withinMs = 1200) => {
+    const t = Date.now();
+    const prev = actionGuardRef.current;
+    if (prev && prev.key === key && t - prev.at < withinMs) return false;
+    actionGuardRef.current = { key, at: t };
+    return true;
+  }, []);
 
-  const saveTriage = () => {
-    const specs = [triage.bleeding === 'severe' ? 'Trauma Surgeon' : null, triage.airway === 'compromised' || triage.avpu === 'U' ? 'Anesthetist' : null, 'Emergency Physician'].filter(Boolean);
-    setInc((i: any) => ({ ...i, triage, shock_index: si, required_specialties: specs }));
-    setTab('route');
-  };
+  // Act on the replanner decision (auto re-route / suggest a faster hospital).
+  useEffect(() => {
+    if (!active || !tdc) return;
+    const handedOver = !!caseRow && caseRow.status !== 'incoming';
+    const settled = active.status === 'Admitted' || active.status === 'Closed';
 
-  const markers = useMemo(() => {
-    const m = [{ id: me.id, lat: me.lat, lng: me.lng, color: '#dc2626', label: 'A', popup: me.unit_code }];
-    m.push({ id: inc.id, lat: inc.lat, lng: inc.lng, color: '#f59e0b', label: '!', popup: 'Scene' });
-    const h = HOSPITALS.find(x => x.id === (inc.assigned_hospital_id ?? ranked[0]?.id));
-    if (h) m.push({ id: h.id, lat: h.lat, lng: h.lng, color: '#10b981', label: 'H', popup: h.name });
-    return m;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [me, inc, ranked]);
+    if (decision.action === 'none') {
+      setSuggestion(prev => (prev ? null : prev));
+      return;
+    }
 
-  const route = useMemo(() => {
-    const h = HOSPITALS.find(x => x.id === (inc.assigned_hospital_id ?? ranked[0]?.id));
-    if (!h) return undefined;
-    return [[me.lat, me.lng], [h.lat, h.lng]] as [number, number][];
-  }, [me, inc.assigned_hospital_id, ranked]);
-  const eta = ranked[0] ? ranked[0].etaMin : null;
+    if (decision.action === 'switch') {
+      setSuggestion(prev => (prev ? null : prev));
+      if (active.assigned_hospital_id === decision.hospitalId) return;
+      if (handedOver || settled) return;
+      if (!allowAction(`switch:${active.id}:${decision.hospitalId}`)) return;
+      try {
+        rpc.changeHospital({
+          incident_id: active.id,
+          hospital_id: decision.hospitalId,
+          reason: decision.reason.slice(0, 200),
+          eta_min: Math.max(1, Math.round(decision.newTdcMin)),
+        });
+        toast(decision.reason, 'warning');
+        setInvalidation(null);
+        setDismissed(null);
+      } catch (e: any) {
+        toast(e?.message ?? 'Something went wrong', 'error');
+      }
+      return;
+    }
 
-  const qrData = { incident: inc.id, status: effectiveInc.status, triage, si, mist, patient: inc.patient_snapshot, units: unitsReq };
+    // decision.action === 'suggest'
+    if (handedOver || settled) {
+      setSuggestion(prev => (prev ? null : prev));
+      return;
+    }
+    if (dismissed && dismissed.hospitalId === decision.hospitalId && now < dismissed.until) return;
+    const name =
+      tdc.ranked.find(r => r.id === decision.hospitalId)?.name ??
+      tdc.all.find(r => r.id === decision.hospitalId)?.name ??
+      decision.hospitalId;
+    setSuggestion(prev => {
+      if (
+        prev &&
+        prev.hospitalId === decision.hospitalId &&
+        prev.reason === decision.reason &&
+        prev.prevTdcMin === decision.prevTdcMin &&
+        prev.newTdcMin === decision.newTdcMin
+      ) {
+        return prev;
+      }
+      return {
+        hospitalId: decision.hospitalId,
+        hospitalName: name,
+        reason: decision.reason,
+        prevTdcMin: decision.prevTdcMin,
+        newTdcMin: decision.newTdcMin,
+        gainMin: decision.gainMin,
+      };
+    });
+  }, [decision, active, tdc, caseRow, dismissed, now, allowAction]);
 
-  // ---------- LOGIN ----------
-  if (stage === 'login') return (
-    <div className="flex min-h-screen flex-col justify-center bg-neutral-950 p-6 text-white">
-      <h1 className="mb-1 text-3xl font-black">SETU<span className="text-red-500">112</span></h1>
-      <p className="mb-8 text-sm text-neutral-400">Ambulance driver console</p>
-      <Card className="space-y-3 border-neutral-800 bg-neutral-900">
-        <input placeholder="Driver email" className="w-full rounded-xl border border-neutral-700 bg-neutral-800 px-3 py-2.5 text-sm" />
-        <input placeholder="Password" type="password" className="w-full rounded-xl border border-neutral-700 bg-neutral-800 px-3 py-2.5 text-sm" />
-        <Btn className="w-full" onClick={() => setStage('unit')}>Sign in</Btn>
-      </Card>
-    </div>
-  );
+  /* ---------------------------------------------------- simulated movement */
+  const moveRef = useRef<{
+    unitId: string;
+    activeId: string | null;
+    target: { lat: number; lng: number } | null;
+    pos: { lat: number; lng: number } | null;
+  }>({ unitId: '', activeId: null, target: null, pos: null });
 
-  // ---------- UNIT SELECT ----------
-  if (stage === 'unit') return (
-    <div className="min-h-screen bg-neutral-950 p-4 text-white">
-      <h1 className="mb-4 mt-6 text-xl font-bold">Select unit</h1>
-      <div className="space-y-2">
-        {AMBULANCES.map(a => (
-          <button key={a.id} onClick={() => { setUnitId(a.id); setStage('app'); }}
-            className="flex w-full items-center justify-between rounded-2xl bg-neutral-800 p-4 text-left">
-            <div><div className="font-bold">{a.unit_code}</div><div className="text-sm text-neutral-400">{a.driver_name}</div></div>
-            <Badge tone={a.type === 'ALS' ? 'red' : 'blue'}>{a.type}</Badge>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
+  useEffect(() => {
+    let target: { lat: number; lng: number } | null = null;
+    if (active && unit) {
+      if (active.status === 'En Route' && active.assigned_hospital_id) {
+        const h = mappedHospitals.find((x: any) => x.id === active.assigned_hospital_id);
+        if (h) target = { lat: h.lat, lng: h.lng };
+      } else if (active.status === 'Dispatched' || active.status === 'On Scene') {
+        target = { lat: active.lat, lng: active.lng };
+      }
+    }
+    moveRef.current = {
+      unitId: unit?.id ?? '',
+      activeId: active?.id ?? null,
+      target,
+      pos: unit ? { lat: unit.lat, lng: unit.lng } : null,
+    };
+  }, [unit, active, mappedHospitals]);
 
-  // ---------- CONSOLE ----------
-  return (
-    <div className="min-h-screen bg-neutral-950 pb-24 text-white">
-      <header className="sticky top-0 z-[1000] flex items-center justify-between bg-neutral-900 px-4 py-3">
-        <div className="flex items-center gap-2 font-bold"><Siren size={18} className="text-red-500" />{me.unit_code} <Badge tone={me.type === 'ALS' ? 'red' : 'blue'}>{me.type}</Badge></div>
-        <button onClick={() => { const ns = status === 'offline' ? 'idle' : 'offline'; writeStore('amb_status', { ...ambStatus, [unitId]: ns }); }}
-          className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-semibold ${status === 'offline' ? 'bg-neutral-700' : 'bg-emerald-600'}`}>
-          <Moon size={14} />{status === 'offline' ? 'Offline' : 'Available'}
-        </button>
-      </header>
+  useEffect(() => {
+    if (!ready) return;
+    const iv = setInterval(() => {
+      const m = moveRef.current;
+      if (!m.unitId || !m.activeId || !m.target || !m.pos) return;
+      const { lat, lng } = m.pos;
+      const t = m.target;
+      if (!(haversineKm(lat, lng, t.lat, t.lng) > 0.05)) return;
+      try {
+        rpc.moveUnit({
+          ambulance_id: m.unitId,
+          lat: lat + (t.lat - lat) * 0.22,
+          lng: lng + (t.lng - lng) * 0.22,
+        });
+      } catch {
+        /* ignore */
+      }
+    }, 2500);
+    return () => clearInterval(iv);
+  }, [ready]);
 
-      {effectiveInc.status === 'Dispatched' && !accepted && (
-        <div className="mx-3 mt-3 animate-pulse rounded-2xl border-2 border-red-500 bg-red-950/60 p-4">
-          <div className="flex items-center gap-2 font-bold text-red-300"><Siren size={18} /> Incoming dispatch</div>
-          <p className="mt-1 text-sm text-neutral-300">Severity: <b className="uppercase">{effectiveInc.severity}</b> · Units required: <b>{unitsReq}</b> · Victims: {effectiveInc.victims_count ?? '—'}</p>
-          <p className="mt-1 text-xs text-neutral-400">{(effectiveInc.patient_snapshot as any)?.full_name} · {(effectiveInc.patient_snapshot as any)?.blood_group}</p>
-          <Btn className="mt-3 w-full bg-red-600" onClick={accept}>Accept</Btn>
+  /* ------------------------------------------------ cache last ranked plan */
+  const lastPlanSigRef = useRef('');
+  useEffect(() => {
+    if (!active || !tdc) return;
+    const top = tdc.ranked.slice(0, 3).map(r => ({ id: r.id, name: r.name, tdcMin: r.tdcMin }));
+    const sig = JSON.stringify({ incident_id: active.id, top });
+    if (sig === lastPlanSigRef.current) return;
+    lastPlanSigRef.current = sig;
+    try {
+      writeStore('ambulance_last_plan', { incident_id: active.id, top, saved_at: new Date().toISOString() });
+    } catch {
+      /* ignore */
+    }
+  }, [active, tdc]);
+
+  /* ------------------------------------------------------------- callbacks */
+  const handleLogin = useCallback((acc: DemoAccount) => {
+    setAccount(acc);
+    setTab('dispatch');
+    try {
+      writeStore('ambulance_session', { accountId: acc.id });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const logout = useCallback(() => {
+    setAccount(null);
+    try {
+      writeStore('ambulance_session', { accountId: null });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const setUnitAvailability = useCallback((status: 'idle' | 'offline') => {
+    if (!unit) return;
+    try {
+      rpc.setUnitStatus({ ambulance_id: unit.id, status });
+      toast(status === 'idle' ? 'You are available for dispatch' : 'You are offline', status === 'idle' ? 'success' : 'neutral');
+    } catch (e: any) {
+      toast(e?.message ?? 'Something went wrong', 'error');
+    }
+  }, [unit]);
+
+  const acceptOffer = useCallback((inc: Incident) => {
+    try {
+      const r = rpc.acceptIncident({ incident_id: inc.id, ambulance_id: unitId });
+      if (r.ok) {
+        toast('Dispatch accepted', 'success');
+        setTab('route');
+      } else {
+        toast(r.error, 'error');
+      }
+    } catch (e: any) {
+      toast(e?.message ?? 'Something went wrong', 'error');
+    }
+  }, [unitId]);
+
+  const declineOffer = useCallback((inc: Incident, reason: string) => {
+    try {
+      rpc.declineIncident({ incident_id: inc.id, ambulance_id: unitId, reason: reason.slice(0, 200) });
+      toast('Dispatch declined', 'warning');
+    } catch (e: any) {
+      toast(e?.message ?? 'Something went wrong', 'error');
+    }
+  }, [unitId]);
+
+  const onSelectHospital = useCallback((recId: string) => {
+    if (!active || !tdc) return;
+    const rec = tdc.all.find(x => x.id === recId) ?? tdc.ranked.find(x => x.id === recId);
+    if (!rec) return;
+    const same = active.assigned_hospital_id === rec.id;
+    if (same && caseRow) return;
+    if (!same && caseRow && caseRow.status !== 'incoming') {
+      toast('Patient already handed over — cannot switch hospital', 'error');
+      return;
+    }
+    try {
+      rpc.changeHospital({
+        incident_id: active.id,
+        hospital_id: rec.id,
+        reason: same ? undefined : active.assigned_hospital_id ? 'Crew choice' : 'Selected',
+        eta_min: Math.max(1, Math.round(rec.etaHospitalMin)),
+      });
+      if (!same) toast(`Heading to ${rec.name}`, 'success');
+      setSuggestion(null);
+      setDismissed(null);
+      setInvalidation(null);
+      setReplanState(prev => ({ ...prev, lastChangeAt: Date.now() }));
+    } catch (e: any) {
+      toast(e?.message ?? 'Something went wrong', 'error');
+    }
+  }, [active, tdc, caseRow]);
+
+  const onReroute = useCallback(() => {
+    if (!active || !tdc || !invalidation) return;
+    const target = tdc.ranked.find(r => r.id !== active.assigned_hospital_id) ?? null;
+    if (!target) {
+      toast('No alternative hospital available', 'error');
+      return;
+    }
+    try {
+      rpc.changeHospital({
+        incident_id: active.id,
+        hospital_id: target.id,
+        reason: ('Re-routed: ' + invalidation.reason).slice(0, 200),
+        eta_min: Math.max(1, Math.round(target.etaHospitalMin)),
+      });
+      toast('Re-routed to ' + target.name, 'success');
+      setInvalidation(null);
+      setSuggestion(null);
+      setDismissed(null);
+      setReplanState(prev => ({ ...prev, lastChangeAt: Date.now() }));
+    } catch (e: any) {
+      toast(e?.message ?? 'Something went wrong', 'error');
+    }
+  }, [active, tdc, invalidation]);
+
+  const onAcceptSuggestion = useCallback(() => {
+    if (!active || !suggestion) return;
+    try {
+      rpc.changeHospital({
+        incident_id: active.id,
+        hospital_id: suggestion.hospitalId,
+        reason: suggestion.reason.slice(0, 200),
+        eta_min: Math.max(1, Math.round(suggestion.newTdcMin)),
+      });
+      setSuggestion(null);
+      setDismissed(null);
+      setInvalidation(null);
+      toast('Re-routed to ' + suggestion.hospitalName, 'success');
+      setReplanState(prev => ({ ...prev, lastChangeAt: Date.now() }));
+    } catch (e: any) {
+      toast(e?.message ?? 'Something went wrong', 'error');
+    }
+  }, [active, suggestion]);
+
+  const onKeepSuggestion = useCallback(() => {
+    if (!suggestion) return;
+    setDismissed({ hospitalId: suggestion.hospitalId, until: Date.now() + ROUTING.replan.suggestDismissSec * 1000 });
+    setSuggestion(null);
+  }, [suggestion]);
+
+  /* ---------------------------------------------------------------- render */
+  if (!ready) return <LoadingScreen />;
+
+  if (!account) {
+    return (
+      <>
+        <LoginScreen onLogin={handleLogin} />
+        <Toaster />
+      </>
+    );
+  }
+
+  if (!unit) {
+    return (
+      <>
+        <div className="flex min-h-[100dvh] items-center justify-center bg-neutral-50 px-5 text-neutral-900">
+          <div className="w-full max-w-md rounded-3xl border border-neutral-200 bg-white p-6 text-center">
+            <div className="text-base font-black text-neutral-900">Unit unavailable</div>
+            <div className="mt-1 text-xs font-medium text-neutral-500">No ambulance is linked to this account.</div>
+            <button
+              type="button"
+              onClick={logout}
+              className="mt-4 inline-flex min-h-[48px] w-full items-center justify-center rounded-2xl bg-neutral-900 text-sm font-semibold text-white hover:bg-neutral-800"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
-      )}
-      {reroute && <div className="mx-3 mt-3 rounded-xl border border-amber-500 bg-amber-500/20 p-3 text-sm font-semibold text-amber-300">{reroute}</div>}
+        <Toaster />
+      </>
+    );
+  }
 
-      <div className="mx-3 mt-3 h-52 overflow-hidden rounded-2xl border border-neutral-800">
-        <MapView markers={markers} route={route} className="h-full w-full" />
+  /* ------------------------------------------------------------ header control */
+  let headerControl: ReactNode;
+  if (active) {
+    headerControl = (
+      <Tag tone={MISSION_TONE[active.status] ?? 'blue'} className="!px-3 !py-1.5 !text-xs">
+        <span className="h-1.5 w-1.5 rounded-full bg-current" />
+        {MISSION_LABEL[active.status] ?? active.status}
+      </Tag>
+    );
+  } else if (unit.status === 'idle' || unit.status === 'offline') {
+    const available = unit.status !== 'offline';
+    headerControl = (
+      <button
+        type="button"
+        role="switch"
+        aria-checked={available}
+        aria-label="Availability"
+        onClick={() => setUnitAvailability(available ? 'offline' : 'idle')}
+        className={`inline-flex min-h-[40px] items-center gap-2 rounded-full border px-2 py-1.5 text-xs font-bold transition-colors ${
+          available ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-neutral-300 bg-white text-neutral-500'
+        }`}
+      >
+        <span className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${available ? 'bg-emerald-500' : 'bg-neutral-700'}`}>
+          <span
+            className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+              available ? 'translate-x-[18px]' : 'translate-x-0.5'
+            }`}
+          />
+        </span>
+        <span className="pr-1.5">{available ? 'Available' : 'Offline'}</span>
+      </button>
+    );
+  } else {
+    headerControl = (
+      <span className="flex items-center gap-1.5">
+        <Tag tone="amber" className="!px-2.5 !py-1.5 !text-[11px]">On mission</Tag>
+        <button
+          type="button"
+          onClick={() => setUnitAvailability('idle')}
+          className="min-h-[36px] rounded-full border border-neutral-300 px-3 text-[11px] font-bold text-neutral-600 transition hover:bg-neutral-100"
+        >
+          Go available
+        </button>
+      </span>
+    );
+  }
+
+  /* --------------------------------------------------------------- tab body */
+  let content: ReactNode;
+  if (tab === 'dispatch') {
+    content = (
+      <DispatchTab
+        unit={unit}
+        driverName={driverName}
+        active={active}
+        caseRow={caseRow}
+        hospitalName={hospitalName}
+        notifications={notifications}
+        now={now}
+        offline={!active && unit.status === 'offline'}
+        onOpenRoute={() => setTab('route')}
+        onOpenTriage={() => setTab('triage')}
+        onOpenHandoff={() => setTab('handoff')}
+        onGoAvailable={() => setUnitAvailability('idle')}
+      />
+    );
+  } else if (tab === 'triage') {
+    content = <PatientCareTab active={active} assessedBy={driverName} />;
+  } else if (tab === 'route') {
+    content = (
+      <RouteTab
+        unit={unit}
+        active={active}
+        caseRow={caseRow}
+        tdc={tdc}
+        reports={reports}
+        zones={zones}
+        now={now}
+        invalidation={invalidation}
+        suggestion={suggestion}
+        onDismissInvalidation={() => setInvalidation(null)}
+        onReroute={onReroute}
+        onAcceptSuggestion={onAcceptSuggestion}
+        onKeepSuggestion={onKeepSuggestion}
+        onSelectHospital={onSelectHospital}
+      />
+    );
+  } else {
+    content = <HandoffTab active={active} caseRow={caseRow} now={now} />;
+  }
+
+  /* ------------------------------------------------------------------ shell */
+  return (
+    <div className="min-h-[100dvh] bg-neutral-50 text-neutral-900">
+      <div className="mx-auto flex min-h-[100dvh] w-full max-w-md flex-col">
+        <header className="sticky top-0 z-[1000] border-b border-neutral-200 bg-white/95 backdrop-blur-md">
+          <div className="flex items-center justify-between gap-2 px-4 pt-3">
+            <Brand size="sm" onDark={false} subtitle="Ambulance" />
+            <button
+              type="button"
+              onClick={logout}
+              aria-label="Sign out"
+              title="Sign out"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-neutral-200 bg-white text-neutral-500 transition hover:bg-neutral-100 hover:text-neutral-900 active:scale-95"
+            >
+              <LogOut size={17} />
+            </button>
+          </div>
+          <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-neutral-100 px-4 py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="text-sm font-black tracking-tight text-neutral-900">{unit.unit_code}</span>
+              <span
+                className={`rounded-md px-1.5 py-0.5 text-[10px] font-black ${
+                  unit.type === 'ALS'
+                    ? 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-200'
+                    : 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200'
+                }`}
+              >
+                {unit.type}
+              </span>
+              <span className="truncate text-[11px] font-medium text-neutral-500">{driverName}</span>
+            </div>
+            <div className="shrink-0">{headerControl}</div>
+          </div>
+        </header>
+
+        <main className="flex-1 px-4 pb-36 pt-4">{content}</main>
       </div>
-      {eta != null && <p className="mx-3 mt-1 text-xs text-neutral-400">ETA to recommended hospital: <b className="text-white">{eta} min</b></p>}
 
-      <nav className="fixed bottom-0 left-0 right-0 z-[1000] flex justify-around border-t border-neutral-800 bg-neutral-900 py-2">
-        {(['dispatch', 'triage', 'route', 'handoff'] as const).map(t => (
-          <button key={t} onClick={() => setTab(t)} className={`px-3 py-1.5 text-xs font-bold capitalize ${tab === t ? 'text-red-400' : 'text-neutral-400'}`}>{t}</button>
-        ))}
+      <nav
+        className="safe-bottom fixed inset-x-0 bottom-0 z-[1000] border-t border-neutral-200 bg-white/95 backdrop-blur-md"
+        aria-label="Primary"
+      >
+        <div className="mx-auto grid max-w-md grid-cols-4">
+          {TABS.map(t => {
+            const Icon = t.icon;
+            const activeTab = tab === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setTab(t.key)}
+                aria-current={activeTab ? 'page' : undefined}
+                className={`flex min-h-[58px] flex-col items-center justify-center gap-1 pt-1.5 text-[11px] font-bold transition-colors ${
+                  activeTab ? 'text-red-600' : 'text-neutral-400 hover:text-neutral-700'
+                }`}
+              >
+                <Icon size={21} strokeWidth={activeTab ? 2.5 : 2} />
+                {t.label}
+                <span className={`mt-0.5 h-0.5 w-7 rounded-full ${activeTab ? 'bg-red-600' : 'bg-transparent'}`} />
+              </button>
+            );
+          })}
+        </div>
       </nav>
 
-      <div className="mx-3 mt-3 space-y-3">
-        {tab === 'dispatch' && (
-          <>
-            <Card className="border-neutral-800 bg-neutral-900">
-              <div className="flex items-center justify-between">
-                <h3 className="font-bold">Units required: {unitsReq}</h3>
-                <div className="flex gap-1">
-                  <button onClick={() => setUnitsReq(u => u + 1)} className="flex items-center gap-1 rounded-lg bg-neutral-800 px-2 py-1 text-xs"><Plus size={12} /> ALS</button>
-                  <button onClick={() => setUnitsReq(u => u + 1)} className="flex items-center gap-1 rounded-lg bg-neutral-800 px-2 py-1 text-xs"><Plus size={12} /> BLS</button>
-                  <button onClick={() => setUnitsReq(u => u + 1)} className="flex items-center gap-1 rounded-lg bg-orange-900/60 px-2 py-1 text-xs text-orange-300"><Flame size={12} /> Fire</button>
-                </div>
-              </div>
-              <p className="mt-1 text-xs text-neutral-500">Nearby assigned: {AMBULANCES.filter(a => a.id !== unitId && a.status !== 'offline').slice(0, 2).map(a => a.unit_code).join(', ') || 'none'}</p>
-            </Card>
-            <div className="grid grid-cols-3 gap-2">
-              <Btn variant="ghost" className="!bg-neutral-800 !text-white !min-h-[52px]" onClick={() => setIncStatus('On Scene', 'on_scene')}>On Scene</Btn>
-              <Btn variant="ghost" className="!bg-neutral-800 !text-white !min-h-[52px]" onClick={() => setIncStatus('En Route', 'pickup')}>Picked Up</Btn>
-              <Btn variant="ghost" className="!bg-neutral-800 !text-white !min-h-[52px]" onClick={() => { setIncStatus('En Route'); writeStore('inc_ts', { er_arrival: new Date().toISOString() }); }}>Arrived</Btn>
-            </div>
-            <Card className="border-neutral-800 bg-neutral-900">
-              <h3 className="mb-2 font-bold">Incident</h3>
-              <div className="space-y-1 text-sm text-neutral-300">
-                <p>Location: {inc.lat.toFixed(4)}, {inc.lng.toFixed(4)}</p>
-                <p>Severity: <Badge tone={sevTone[sev]}>{sev}</Badge> · SI {si ?? '—'}</p>
-                <p>Crash telemetry: peak {inc.crash_telemetry?.peak_g ?? '—'}g · {inc.crash_telemetry?.speed_before ?? '—'}→{inc.crash_telemetry?.speed_after ?? '—'} km/h</p>
-                <p>Status: <b className="text-white">{effectiveInc.status}</b></p>
-              </div>
-            </Card>
-          </>
-        )}
+      {offer && (
+        <OfferTakeover
+          inc={offer.inc}
+          expiresAt={offer.expiresAt}
+          now={now}
+          unit={unit}
+          onAccept={() => acceptOffer(offer.inc)}
+          onDecline={reason => declineOffer(offer.inc, reason)}
+        />
+      )}
 
-        {tab === 'triage' && (
-          <Card className="border-neutral-800 bg-neutral-900">
-            <h3 className="mb-3 font-bold">Visual Triage</h3>
-            <div className="mb-3 flex gap-2">{(['A', 'V', 'P', 'U'] as const).map(v => <Chip key={v} label={v} active={triage.avpu === v} onClick={() => setTriage((t: any) => ({ ...t, avpu: v }))} />)}</div>
-            <div className="mb-3 flex gap-2">
-              <Chip label="Airway clear" active={triage.airway === 'clear'} onClick={() => setTriage((t: any) => ({ ...t, airway: 'clear' }))} />
-              <Chip label="Compromised" active={triage.airway === 'compromised'} onClick={() => setTriage((t: any) => ({ ...t, airway: 'compromised' }))} />
-            </div>
-            <div className="mb-3 flex gap-2">{(['none', 'controlled', 'severe'] as const).map(b => <Chip key={b} label={b} active={triage.bleeding === b} onClick={() => setTriage((t: any) => ({ ...t, bleeding: b }))} />)}</div>
-            <div className="grid grid-cols-3 gap-2">
-              <Stepper label="HR" value={triage.hr} onChange={v => setTriage((t: any) => ({ ...t, hr: v }))} max={220} />
-              <Stepper label="SBP" value={triage.sbp} onChange={v => setTriage((t: any) => ({ ...t, sbp: v }))} max={260} />
-              <Stepper label="SpO2" value={triage.spo2} onChange={v => setTriage((t: any) => ({ ...t, spo2: v }))} max={100} unit="%" />
-            </div>
-            {si != null && <div className="mt-3 flex items-center justify-between rounded-xl bg-neutral-800 p-3"><span className="text-sm text-neutral-400">Shock Index</span><Badge tone={sevTone[siSeverity(si, triage)]}>{si} · {sev === 'critical' ? 'Critical' : sev === 'moderate' ? 'Guarded' : 'Stable'}</Badge></div>}
-            <Btn className="mt-3 w-full" onClick={saveTriage}>Save & Route</Btn>
-          </Card>
-        )}
-
-        {tab === 'route' && (
-          <>
-            {eta != null && <Card className="flex items-center gap-3 border-neutral-800 bg-neutral-900"><Navigation size={22} className="text-red-400" /><div><div className="text-xl font-bold">{eta} min</div><div className="text-xs text-neutral-400">ETA to recommended hospital</div></div></Card>}
-            <Card className="border-neutral-800 bg-neutral-900">
-              <h3 className="mb-2 font-bold">Recommended hospitals</h3>
-              <div className="space-y-2">
-                {ranked.map((r, i) => {
-                  const h = HOSPITALS.find(x => x.id === r.id)!;
-                  const ctOff = ctOverride[h.id] === false;
-                  return (
-                    <button key={r.id} onClick={() => { setInc((i2: any) => ({ ...i2, assigned_hospital_id: h.id })); writeStore('inc_hosp', { ...incHosp, [inc.id]: h.id }); }}
-                      className={`w-full rounded-xl border p-3 text-left ${inc.assigned_hospital_id === h.id ? 'border-red-500 bg-red-950/40' : 'border-neutral-700 bg-neutral-800'}`}>
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold">{i + 1}. {h.name}</span>
-                        <Badge tone={h.trauma_level === 'L1' ? 'red' : h.trauma_level === 'L2' ? 'amber' : 'neutral'}>{h.trauma_level} · {r.etaMin}m</Badge>
-                      </div>
-                      <p className="mt-1 text-xs text-neutral-400">{r.reasons.join(' · ')}</p>
-                      {ctOff && <p className="mt-1 text-xs font-bold text-red-400">CT offline</p>}
-                    </button>
-                  );
-                })}
-              </div>
-            </Card>
-            <Card className="border-neutral-800 bg-neutral-900">
-              <h3 className="mb-2 font-bold">All hospitals (live)</h3>
-              <div className="space-y-1.5">
-                {HOSPITALS.map(h => {
-                  const ctOff = ctOverride[h.id] === false;
-                  const hbAge = Math.round((Date.now() - h.last_heartbeat) / 60000);
-                  return (
-                    <div key={h.id} className="flex items-center justify-between rounded-lg bg-neutral-800 px-3 py-2 text-sm">
-                      <span className="truncate">{h.name}</span>
-                      <span className="text-xs text-neutral-400">ICU {h.icu_beds} · CT {ctOff ? '✗' : '✓'} · Blood {h.blood_ready ? '✓' : '✗'} · {hbAge < 6 ? 'live' : `${hbAge}m`}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </Card>
-          </>
-        )}
-
-        {tab === 'handoff' && (
-          <>
-            <Card className="border-neutral-800 bg-neutral-900">
-              <h3 className="mb-2 font-bold">MIST Summary</h3>
-              {[['Mechanism', mist.mechanism ?? 'Road collision'], ['Injuries', mist.injuries ?? '—'], ['Signs', `HR ${triage.hr} · SBP ${triage.sbp} · SpO2 ${triage.spo2} · SI ${si ?? '—'}`], ['Treatment', mist.treatment ?? '—']].map(([k, v]) => (
-                <div key={k} className="mb-2"><div className="text-xs font-bold text-neutral-400">{k}</div>
-                  <input defaultValue={v} onBlur={e => setMist((m: any) => ({ ...m, [k.toLowerCase()]: e.target.value }))} className="w-full rounded-lg bg-neutral-800 px-3 py-2 text-sm outline-none" /></div>
-              ))}
-              <Btn className="w-full" icon={Send} onClick={() => { setInc((i: any) => ({ ...i, mist: { ...mist, signs: `HR ${triage.hr} SBP ${triage.sbp} SpO2 ${triage.spo2} SI ${si}` } })); alert('MIST sent to ER'); }}>Send MIST to ER</Btn>
-            </Card>
-            <div className="flex gap-2">
-              <Btn variant="ghost" className="flex-1 !bg-neutral-800 !text-white" onClick={() => setShowQr(!showQr)} icon={QrCode}>QR Passport</Btn>
-              <Btn variant="ghost" className="flex-1 !bg-neutral-800 !text-white" icon={CheckCircle2} onClick={() => setIncStatus('Admitted')}>Admit</Btn>
-            </div>
-            {showQr && <QrPassport data={qrData} />}
-          </>
-        )}
-      </div>
+      <Toaster />
     </div>
   );
 }

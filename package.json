@@ -1,9 +1,15 @@
 {
-  "name": "setu112",
+  "name": "safedrive",
   "private": true,
   "scripts": {
-    "dev": "pnpm -r --parallel run dev",
-    "build": "pnpm -r run build"
+    "dev": "node scripts/dev.mjs",
+    "dev:apps": "pnpm -r --parallel run dev",
+    "build": "pnpm -r run build",
+    "test": "vitest run",
+    "icons": "node scripts/make-icons.mjs"
   },
-  "packageManager": "pnpm@12.29.0"
+  "packageManager": "pnpm@12.29.0",
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  }
 }

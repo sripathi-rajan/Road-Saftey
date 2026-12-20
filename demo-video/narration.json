@@ -1,0 +1,65 @@
+{
+  "total": 56.85333333333333,
+  "narration": [
+    {
+      "t": 2.2586666666666666,
+      "text": "SafeDrive — road safety, simplified"
+    },
+    {
+      "t": 4.260666666666666,
+      "text": "Crash detection is always armed while you drive"
+    },
+    {
+      "t": 6.408,
+      "text": "If a crash is detected, it is auto-notified to the department"
+    },
+    {
+      "t": 8.684666666666667,
+      "text": "Witnessed an accident? Report it with a photo — control verifies, then dispatches"
+    },
+    {
+      "t": 10.888,
+      "text": "Crash detected — cancel window running…"
+    },
+    {
+      "t": 13.693333333333333,
+      "text": "Window expires → SOS sent automatically, ambulance dispatched"
+    },
+    {
+      "t": 22.110666666666667,
+      "text": "CRASH ALERT — like a ride request, nearest units first"
+    },
+    {
+      "t": 23.983999999999998,
+      "text": "Slide to accept — first driver to accept gets the case"
+    },
+    {
+      "t": 26.850666666666665,
+      "text": "Assigned! Route shows estimated time to scene → hospital, and traffic condition"
+    },
+    {
+      "t": 30.937333333333335,
+      "text": "On scene — crew fills a one-tap Patient Care Report in under a minute"
+    },
+    {
+      "t": 33.18666666666667,
+      "text": "One tap — report goes straight to the hospital; ETA and prep checklist update instantly"
+    },
+    {
+      "t": 37.69533333333333,
+      "text": "Hospital prepares before arrival — crew confirms arrival at ER"
+    },
+    {
+      "t": 43.76733333333333,
+      "text": "Hospital portal — information only: who is coming, care report, ETA, what to prepare"
+    },
+    {
+      "t": 46.708,
+      "text": "Care report, vitals, requested resources and preparation checklist — visible the moment the crew sends it"
+    },
+    {
+      "t": 53.074,
+      "text": "Control room tracks the full timeline — report, dispatch, care, hospital"
+    }
+  ]
+}

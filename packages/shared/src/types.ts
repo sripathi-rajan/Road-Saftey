@@ -2,7 +2,9 @@
 export type Role = 'user' | 'driver' | 'hospital_staff' | 'admin';
 export type StaffRole = 'doctor' | 'nurse' | 'billing' | 'admin';
 export type TraumaLevel = 'L1' | 'L2' | 'PHC';
-export type IncidentStatus = 'Reported' | 'Dispatched' | 'On Scene' | 'En Route' | 'Admitted' | 'Closed';
+export type IncidentStatus = 'Pending verification' | 'Reported' | 'Rejected' | 'Dispatched' | 'On Scene' | 'En Route' | 'Admitted' | 'Closed';
+export type IncidentSource = 'auto_crash' | 'manual_sos' | 'bystander_report' | 'phone_call';
+export type VerificationMethod = 'call_confirmed' | 'photo_only' | 'operator_call' | 'unverified_dispatch';
 export type CaseStatus = 'incoming' | 'arrived' | 'admitted' | 'in_treatment' | 'in_ot_icu' | 'discharged' | 'transferred';
 export type RequestType = 'blood' | 'ct' | 'ot' | 'icu_bed' | 'ventilator' | 'specialist' | 'custom';
 export type RequestStatus = 'sent' | 'accepted' | 'ready' | 'cannot_do';
@@ -38,9 +40,27 @@ export interface Ambulance {
   lat: number; lng: number; status: 'idle' | 'assigned' | 'on_scene' | 'en_route' | 'offline';
 }
 
+export interface IncidentVerification {
+  status: 'pending' | 'confirmed' | 'rejected' | 'dispatched_unverified';
+  waiting_since: string;
+  verified_at?: string;
+  verified_by?: string;
+  method?: VerificationMethod;
+  duplicate_of?: string | null;
+  call_attempts?: number;
+  call_unanswered?: boolean;
+  escalation?: boolean;
+  reject_reason?: string | null;
+}
+
 export interface Incident {
   id: string; user_id: string | null; lat: number; lng: number;
-  source: 'auto_crash' | 'manual_sos'; status: IncidentStatus; severity: Severity;
+  source: IncidentSource; status: IncidentStatus; severity: Severity;
+  reporter_name?: string | null; reporter_phone?: string | null;
+  reporter_key?: string | null; report_note?: string | null; photo_url?: string | null;
+  verification?: IncidentVerification;
+  merged_into?: string | null; merged_from?: string[];
+  required_resources?: string[];
   units_required: number; victims_count: number | null;
   triage: Record<string, unknown>; shock_index: number | null;
   mist: Record<string, unknown>;
@@ -49,7 +69,63 @@ export interface Incident {
   timestamps: Record<string, string>;
   patient_snapshot: Record<string, unknown>;
   crash_telemetry: Record<string, unknown>;
+  accuracy?: number;
+  broadcast?: IncidentBroadcast;
+  client_id?: string;
   created_at: string; updated_at: string;
+}
+
+export interface BroadcastOffer { ambulance_id: string; offered_at: string; expires_at: string; wave: number }
+export interface IncidentBroadcast {
+  wave: number;
+  offers: BroadcastOffer[];
+  declined?: { ambulance_id: string; reason: string; at: string }[];
+  expired?: string[];
+}
+
+export type HazardZoneType = 'festival' | 'procession' | 'heavy_traffic' | 'road_work' | 'closure' | 'accident_blockage' | 'other';
+export type HazardSeverity = 'advisory' | 'slow' | 'blocked';
+export type HazardSource = 'control' | 'citizen' | 'driver';
+export type HazardStatus = 'active' | 'pending' | 'expired' | 'rejected';
+
+export interface HazardZone {
+  id: string; type: HazardZoneType; lat: number; lng: number; radius_m: number;
+  severity: HazardSeverity; note: string;
+  starts_at: string; ends_at: string;
+  source: HazardSource; status: HazardStatus;
+  created_by: string; created_at: string;
+  promoted_from?: string | null;
+}
+
+/** @deprecated use HazardZone — kept for type compatibility during migration */
+export type RoadClosure = HazardZone;
+
+export interface AppNotification {
+  id: string; incident_id: string | null;
+  recipient_type: 'relative' | 'ambulance' | 'hospital' | 'control' | 'citizen' | '112';
+  recipient: string; channel: 'sms' | 'push' | 'call' | 'inapp';
+  status: 'sent' | 'mock' | 'queued' | 'delivered' | 'failed';
+  created_at: string;
+}
+
+export interface MockPacket {
+  id: string; incident_id: string; hospital_id: string | null; scheme: string;
+  status: PacketStatus; updated_at: string;
+}
+
+export interface RpcEvent { id: string; type: string; payload: Record<string, unknown>; created_at: string }
+
+export interface Relative { name: string; relation: string; phone: string; notify: boolean; insurance?: string }
+
+/** Local citizen emergency profile (dummy-auth mode). */
+export interface CitizenProfile {
+  full_name: string; blood_group: string; dob: string; aadhaar: string;
+  phone?: string;
+  conditions: string; allergies: string; meds: string;
+  vehicle: { number: string; make_model: string };
+  vehicle_insurance: { provider: string; policy_no: string; expiry: string };
+  health_insurance: { provider: string; policy_no: string; sum_insured: string };
+  relatives: Relative[];
 }
 
 export interface HospitalStaff {
@@ -102,6 +178,38 @@ export interface SchemeRule {
   id: string; scheme: string; rules: Record<string, unknown>; version: number;
 }
 
+/* ------------------------------------------------------- patient care report */
+
+export interface CareReportData {
+  patient_name?: string | null;
+  age?: number | string | null;
+  sex?: 'M' | 'F' | 'O' | 'Unknown' | null;
+  avpu?: 'A' | 'V' | 'P' | 'U' | null;
+  airway?: 'clear' | 'compromised' | null;
+  breathing?: string | null;
+  bleeding?: 'none' | 'controlled' | 'severe' | null;
+  hr?: number | null;
+  sbp?: number | null;
+  spo2?: number | null;
+  injuries?: string[];
+  injury_detail?: string | null;
+  mechanism?: string | null;
+  treatment?: string[];
+  notes?: string | null;
+  required_resources?: string[];
+}
+
+export interface CareReportVersion {
+  version: number; at: string; by: string; data: CareReportData;
+}
+
+export interface PatientCareReport {
+  incident_id: string;
+  versions: CareReportVersion[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AuditLog {
   id: string; incident_id: string | null; role: string; action: string; created_at: string;
 }
@@ -112,6 +220,6 @@ export interface CitizenReport {
   status: 'new' | 'reviewed' | 'resolved'; created_at: string;
 }
 
-export const SPECIALTIES = ['Trauma Surgeon', 'Orthopedic', 'Neurosurgeon', 'Anesthetist', 'Emergency Physician'];
+export const SPECIALTIES = ['Trauma Surgeon', 'Orthopaedic', 'Neurosurgeon', 'Anaesthetist', 'Emergency Physician'];
 export const PREP_ITEMS = ['blood_standby', 'ot', 'ct', 'icu_bed', 'ventilator', 'specialist_alert', 'scheme_preauth'] as const;
 export const CASE_STATUS_ORDER: CaseStatus[] = ['incoming', 'arrived', 'admitted', 'in_treatment', 'in_ot_icu', 'discharged', 'transferred'];
